@@ -1,9 +1,37 @@
 import logging
+from copy import copy
 
 from sglang.srt.server_args import ServerArgs, get_global_server_args
 from sglang.srt.utils.common import is_blackwell, is_musa
 
 logger = logging.getLogger(__name__)
+
+
+def make_draft_server_args(server_args: ServerArgs) -> ServerArgs:
+    """Return a draft-worker-local ServerArgs copy.
+
+    Target model hooks may force settings that are correct for the verifier but
+    too restrictive for an independent draft model. Keep the original args
+    untouched and only apply explicit draft overrides to the copy.
+    """
+
+    draft_server_args = copy(server_args)
+    if server_args.speculative_draft_page_size is not None:
+        draft_page_size = server_args.speculative_draft_page_size
+        if draft_page_size <= 0:
+            raise ValueError(
+                f"speculative_draft_page_size must be positive, got {draft_page_size}."
+            )
+        if server_args.page_size % draft_page_size != 0:
+            raise ValueError(
+                "speculative_draft_page_size must divide the target page_size when "
+                "the draft worker shares the target allocator, got "
+                f"{draft_page_size=} and target page_size={server_args.page_size}."
+        )
+        draft_server_args.page_size = draft_page_size
+    if server_args.speculative_draft_kv_cache_dtype is not None:
+        draft_server_args.kv_cache_dtype = server_args.speculative_draft_kv_cache_dtype
+    return draft_server_args
 
 
 class DraftBackendFactory:

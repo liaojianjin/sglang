@@ -35,15 +35,15 @@ def apply_deepseek_v4_defaults(server_args: "ServerArgs", model_arch: str) -> No
 
     if server_args.speculative_algorithm is not None:
         assert (
-            server_args.speculative_algorithm == "EAGLE"
-        ), f"Only EAGLE speculative algorithm is supported for {model_arch}"
+            server_args.speculative_algorithm in ("EAGLE", "EAGLE3")
+        ), f"Only EAGLE-family speculative algorithm is supported for {model_arch}"
         assert (
             server_args.speculative_eagle_topk == 1
-        ), f"Only EAGLE speculative algorithm with topk == 1 is supported for {model_arch}"
+        ), f"Only EAGLE-family speculative algorithm with topk == 1 is supported for {model_arch}"
 
         if not envs.SGLANG_ENABLE_SPEC_V2.get():
             envs.SGLANG_ENABLE_SPEC_V2.set(True)
-            logger.warning("Spec v2 is enabled for EAGLE speculative decoding.")
+            logger.warning("Spec v2 is enabled for EAGLE-family speculative decoding.")
 
     if server_args.swa_full_tokens_ratio == ServerArgs.swa_full_tokens_ratio:
         server_args.swa_full_tokens_ratio = 0.1

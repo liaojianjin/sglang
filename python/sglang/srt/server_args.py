@@ -590,6 +590,8 @@ class ServerArgs:
     speculative_attention_mode: str = "prefill"
     speculative_draft_attention_backend: Optional[str] = None
     speculative_draft_window_size: Optional[int] = None
+    speculative_draft_page_size: Optional[int] = None
+    speculative_draft_kv_cache_dtype: Optional[str] = None
     speculative_moe_runner_backend: Optional[str] = None
     speculative_moe_a2a_backend: Optional[str] = None
     speculative_draft_model_quantization: Optional[str] = None
@@ -5881,6 +5883,25 @@ class ServerArgs:
             "local KV cache (paged backends may retain up to one extra page on the "
             "left for alignment). Default is full attention/context.",
             default=ServerArgs.speculative_draft_window_size,
+        )
+        parser.add_argument(
+            "--speculative-draft-page-size",
+            type=int,
+            default=ServerArgs.speculative_draft_page_size,
+            help="Optional page-size override for the speculative draft model KV cache. "
+            "The target model keeps --page-size. This is intended for draft-only "
+            "attention backends with stricter page-size requirements, such as FA4 "
+            "or TRTLLM MHA.",
+        )
+        parser.add_argument(
+            "--speculative-draft-kv-cache-dtype",
+            type=str,
+            default=ServerArgs.speculative_draft_kv_cache_dtype,
+            choices=["auto", "fp8_e5m2", "fp8_e4m3", "bf16", "bfloat16", "fp4_e2m1"],
+            help="Optional KV cache dtype override for the speculative draft model. "
+            "When unset, the draft model uses --kv-cache-dtype. This is useful when "
+            "the target model requires FP8 KV cache but the draft attention backend "
+            "does not support FP8 KV cache.",
         )
         parser.add_argument(
             "--speculative-moe-runner-backend",
