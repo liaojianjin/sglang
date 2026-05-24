@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from sglang.srt.utils import add_prefix
+from sglang.srt.utils import add_prefix, is_npu
 
 # Adapted from
 # https://github.com/SafeAILab/EAGLE/blob/main/eagle/model/cnets.py
@@ -26,7 +26,7 @@ import torch
 from torch import nn
 from transformers import LlamaConfig
 
-from sglang.srt.distributed import get_pp_group
+from sglang.srt.distributed import get_pp_group, get_tensor_model_parallel_rank
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -37,11 +37,119 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.llama import LlamaDecoderLayer, LlamaForCausalLM, LlamaMLP
+from sglang.srt.models.llama import LlamaAttention as BaseLlamaAttention
+from sglang.srt.models.llama import LlamaForCausalLM, LlamaMLP
 from sglang.srt.server_args import get_global_server_args
 
+_is_npu = is_npu()
 
-class LlamaDecoderLayer(LlamaDecoderLayer):
+
+def _get_config_draft_window_size(config: LlamaConfig) -> Optional[int]:
+    for attr in ("sliding_window_size", "sliding_window"):
+        value = getattr(config, attr, None)
+        if value is not None:
+            return int(value)
+    return None
+
+
+def _use_attention_sink(config: LlamaConfig) -> bool:
+    eagle_config = getattr(config, "eagle_config", None) or {}
+    return any(
+        bool(getattr(config, attr, False))
+        for attr in (
+            "attention_sink_bias",
+            "add_swa_attention_sink_bias",
+            "attention_sink",
+            "attn_sink",
+            "use_attention_sink",
+            "use_attn_sink",
+        )
+    ) or any(
+        bool(eagle_config.get(attr, False))
+        for attr in (
+            "attention_sink_bias",
+            "add_swa_attention_sink_bias",
+            "attention_sink",
+            "attn_sink",
+            "use_attention_sink",
+            "use_attn_sink",
+        )
+    )
+
+
+class LlamaEagle3Attention(BaseLlamaAttention):
+    def __init__(
+        self,
+        config: LlamaConfig,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        layer_id: int = 0,
+        rope_theta: float = 10000,
+        rope_scaling: Optional[dict] = None,
+        rope_is_neox_style: bool = True,
+        max_position_embeddings: int = 8192,
+        quant_config: Optional[QuantizationConfig] = None,
+        attention_sink: bool = False,
+        prefix: str = "",
+        bias: bool = False,
+    ) -> None:
+        super().__init__(
+            config=config,
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            layer_id=layer_id,
+            rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
+            rope_is_neox_style=rope_is_neox_style,
+            max_position_embeddings=max_position_embeddings,
+            quant_config=quant_config,
+            prefix=prefix,
+            bias=bias,
+        )
+        self.attn_sink = None
+        if attention_sink:
+            server_args = get_global_server_args()
+            attn_backend = (
+                server_args.speculative_draft_attention_backend
+                or server_args.attention_backend
+            )
+            sinks_dtype = (
+                torch.float32 if attn_backend == "trtllm_mha" else torch.bfloat16
+            )
+            self.attn_sink = nn.Parameter(
+                torch.empty(self.num_heads, dtype=sinks_dtype), requires_grad=False
+            )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        if (
+            not _is_npu
+            or not hasattr(self.rotary_emb, "get_cos_sin_with_position")
+            or forward_batch.forward_mode.is_extend()
+        ):
+            q, k, v = self.forward_prepare_native(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
+        else:
+            q, k, v = self.forward_prepare_npu(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+
+        attn_output = self.attn(q, k, v, forward_batch, sinks=self.attn_sink)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+
+class LlamaDecoderLayer(nn.Module):
     def __init__(
         self,
         config: LlamaConfig,
@@ -50,7 +158,45 @@ class LlamaDecoderLayer(LlamaDecoderLayer):
         draft_window_size: Optional[int] = None,
         prefix: str = "",
     ) -> None:
-        super().__init__(config, layer_id, quant_config, prefix)
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_theta = rope_parameters.get("rope_theta", 10000)
+            rope_scaling = rope_parameters
+        else:
+            rope_theta = getattr(config, "rope_theta", 10000)
+            rope_scaling = getattr(config, "rope_scaling", None)
+        if rope_scaling is not None and getattr(
+            config, "original_max_position_embeddings", None
+        ):
+            rope_scaling["original_max_position_embeddings"] = (
+                config.original_max_position_embeddings
+            )
+        rope_is_neox_style = getattr(config, "rope_is_neox_style", True)
+        max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
+        attention_bias = getattr(config, "attention_bias", False) or getattr(
+            config, "bias", False
+        )
+        self.self_attn = LlamaEagle3Attention(
+            config=config,
+            hidden_size=self.hidden_size,
+            num_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
+            layer_id=layer_id,
+            rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
+            rope_is_neox_style=rope_is_neox_style,
+            max_position_embeddings=max_position_embeddings,
+            quant_config=quant_config,
+            attention_sink=_use_attention_sink(config),
+            prefix=add_prefix("self_attn", prefix),
+            bias=attention_bias,
+        )
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
 
         # Input layer concats embeds + target_hidden before qkv (input dim 2x).
         self.is_input_layer = layer_id == 0
@@ -308,6 +454,8 @@ class LlamaForCausalLMEagle3(LlamaForCausalLM):
             "aux_norm_low": "fc_norm.0",
             "aux_norm_mid": "fc_norm.1",
             "aux_norm_high": "fc_norm.2",
+            "attention_sink_bias": "attn_sink",
+            "sinks": "attn_sink",
         }
 
         for name, loaded_weight in weights:
@@ -330,20 +478,40 @@ class LlamaForCausalLMEagle3(LlamaForCausalLM):
                 param_name = f"model.{name}" if name not in params_dict else name
                 if param_name in params_dict:
                     param = params_dict[param_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight, shard_id)
+                    if "attn_sink" in param_name:
+                        self._load_attention_sink_weight(param, loaded_weight)
+                    else:
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight, shard_id)
                 break
             else:
                 # Handle regular parameters
                 param_name = name if name in params_dict else f"model.{name}"
                 if param_name in params_dict:
                     param = params_dict[param_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight)
+                    if "attn_sink" in param_name:
+                        self._load_attention_sink_weight(param, loaded_weight)
+                    else:
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight)
+
+    @staticmethod
+    def _load_attention_sink_weight(param: torch.Tensor, loaded_weight: torch.Tensor):
+        if loaded_weight.numel() == param.numel():
+            param.data.copy_(loaded_weight.to(dtype=param.dtype))
+            return
+
+        start = get_tensor_model_parallel_rank() * param.numel()
+        shard = loaded_weight.flatten()[start : start + param.numel()]
+        assert shard.numel() == param.numel(), (
+            f"Attempted to load attention sink weight ({loaded_weight.size()}) "
+            f"into parameter ({param.size()})"
+        )
+        param.data.copy_(shard.view_as(param).to(dtype=param.dtype))
 
     def get_hot_token_id(self):
         return self.hot_token_id
@@ -353,7 +521,7 @@ class LlamaForCausalLMEagle3(LlamaForCausalLM):
         draft_window_size: Optional[int] = (
             int(server_args.speculative_draft_window_size)
             if server_args.speculative_draft_window_size is not None
-            else None
+            else _get_config_draft_window_size(self.config)
         )
         return draft_window_size
 

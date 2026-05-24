@@ -42,8 +42,16 @@ The Llama EAGLE3 draft model must pass both features down to
 - sliding-window size, usually via `--speculative-draft-window-size`
 - per-head attention sink tensor via `sinks=...`
 
+When `--speculative-draft-window-size` is unset, Llama EAGLE3 also reads
+`sliding_window_size` or `sliding_window` from the draft config. Attention sinks
+are enabled by config flags such as `attention_sink_bias`,
+`add_swa_attention_sink_bias`, `attention_sink`, or `use_attention_sink`. Sink
+weights named `sinks`, `attention_sink_bias`, or `attn_sink` are mapped to the
+draft attention module.
+
 Check the attention sink shape after tensor parallel sharding. The sink tensor
-should match the local query-head count consumed by the draft attention layer.
+is sliced by query-head rank and should match the local query-head count consumed
+by the draft attention layer.
 
 ## Page size
 
