@@ -996,7 +996,12 @@ class MooncakeKVManager(CommonKVManager):
                         )
                         or rc
                     )
-            elif st in (StateType.SWA, StateType.DSA, StateType.SWA_RING):
+            elif st in (
+                StateType.SWA,
+                StateType.DRAFT_SWA,
+                StateType.DSA,
+                StateType.SWA_RING,
+            ):
                 if (
                     target_rank_registration_info is not None
                     and not self.is_mla_backend

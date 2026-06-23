@@ -1045,7 +1045,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             for st in state_types:
                 if st == StateType.MAMBA:
                     state_indices.append(_mamba_payload())
-                elif st == StateType.SWA:
+                elif st in (StateType.SWA, StateType.DRAFT_SWA):
                     state_indices.append(_swa_payload())
                 elif st == StateType.DSA:
                     state_indices.append(_dsa_payload())

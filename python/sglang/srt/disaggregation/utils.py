@@ -699,6 +699,14 @@ def setup_state_kv_args(
                     kv_args, StateType.DSA, data_ptrs, data_lens, item_lens
                 )
 
+    if draft_token_to_kv_pool is not None and isinstance(
+        draft_token_to_kv_pool, BaseSWAKVPool
+    ):
+        data_ptrs, data_lens, item_lens = draft_token_to_kv_pool.get_state_buf_infos()
+        append_state_component(
+            kv_args, StateType.DRAFT_SWA, data_ptrs, data_lens, item_lens
+        )
+
     if (
         StateType.MAMBA not in kv_args.state_types
         and req_to_token_pool is not None
