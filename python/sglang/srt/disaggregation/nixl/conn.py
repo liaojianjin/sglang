@@ -951,6 +951,7 @@ class NixlKVManager(CommonKVManager):
         dst_data_indices: npt.NDArray[np.int32],
         dst_gpu_id: int,
         notif: str,
+        force_mha_layout: bool = False,
     ):
         """Generic KV cache transfer supporting both MHA and MLA architectures.
         Used by both send_kvcache and maybe_send_extra."""
@@ -1006,7 +1007,7 @@ class NixlKVManager(CommonKVManager):
 
         logger.debug(f"sending kvcache to {peer_name} with notif {notif}")
         # Make descs
-        if self.is_mla_backend:
+        if self.is_mla_backend and not force_mha_layout:
             src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
                 self.get_mla_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
             )
@@ -1614,6 +1615,7 @@ class NixlKVManager(CommonKVManager):
                     )
             elif st in (
                 StateType.SWA,
+                StateType.DRAFT_FULL,
                 StateType.DRAFT_SWA,
                 StateType.DSA,
                 StateType.SWA_RING,
@@ -1627,6 +1629,7 @@ class NixlKVManager(CommonKVManager):
                         f"State index length mismatch at component {i}: "
                         f"prefill={len(src_indices)}, dst={len(dst_indices)}"
                     )
+                force_mha_layout = st in (StateType.DRAFT_FULL, StateType.DRAFT_SWA)
                 h = self._send_kvcache_generic(
                     peer_name=peer_name,
                     src_data_ptrs=src_ptrs,
@@ -1636,6 +1639,7 @@ class NixlKVManager(CommonKVManager):
                     dst_data_indices=np.array(dst_indices, dtype=np.int32),
                     dst_gpu_id=dst_gpu_id,
                     notif=comp_notif,
+                    force_mha_layout=force_mha_layout,
                 )
             else:
                 raise RuntimeError(

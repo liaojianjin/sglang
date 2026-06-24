@@ -1092,7 +1092,7 @@ class MoriKVManager(CommonKVManager):
                         dst_dims,
                     )
                 )
-            elif st in ("swa", "draft_swa", "dsa", "swa_ring"):
+            elif st in ("swa", "draft_full", "draft_swa", "dsa", "swa_ring"):
                 statuses.extend(
                     self._send_swa_dsa_state(
                         peer_info,
@@ -1211,7 +1211,7 @@ class MoriKVManager(CommonKVManager):
     ) -> List[TransferStatus]:
         # TP mismatch check for non-MLA SWA
         if (
-            state_type in ("swa", "draft_swa")
+            state_type in ("swa", "draft_full", "draft_swa")
             and not self.is_mla_backend
             and peer_info.decode_tp_size != self.attn_tp_size
         ):

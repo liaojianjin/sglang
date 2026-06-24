@@ -636,6 +636,7 @@ def setup_state_kv_args(
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
     kv_args.state_data_ptrs = []
@@ -702,10 +703,21 @@ def setup_state_kv_args(
     if draft_token_to_kv_pool is not None and isinstance(
         draft_token_to_kv_pool, BaseSWAKVPool
     ):
+        if is_mla_backend(token_to_kv_pool) and isinstance(
+            draft_token_to_kv_pool, SWAKVPool
+        ):
+            data_ptrs, data_lens, item_lens = (
+                draft_token_to_kv_pool.get_contiguous_buf_infos()
+            )
+            if data_ptrs:
+                append_state_component(
+                    kv_args, StateType.DRAFT_FULL, data_ptrs, data_lens, item_lens
+                )
         data_ptrs, data_lens, item_lens = draft_token_to_kv_pool.get_state_buf_infos()
-        append_state_component(
-            kv_args, StateType.DRAFT_SWA, data_ptrs, data_lens, item_lens
-        )
+        if data_ptrs:
+            append_state_component(
+                kv_args, StateType.DRAFT_SWA, data_ptrs, data_lens, item_lens
+            )
 
     if (
         StateType.MAMBA not in kv_args.state_types

@@ -60,6 +60,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.utils.nvtx_utils import scheduler_nvtx_method
 
@@ -159,7 +160,9 @@ class PrefillBootstrapQueue:
             self.token_to_kv_pool.get_contiguous_buf_infos()
         )
 
-        if self.draft_token_to_kv_pool is not None:
+        if self.draft_token_to_kv_pool is not None and not (
+            self.is_mla_backend and isinstance(self.draft_token_to_kv_pool, SWAKVPool)
+        ):
             # We should also transfer draft model kv cache. The indices are
             # always shared with a target model.
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
@@ -1053,6 +1056,8 @@ class SchedulerDisaggregationPrefillMixin:
             for st in state_types:
                 if st == StateType.MAMBA:
                     state_indices.append(_mamba_payload())
+                elif st == StateType.DRAFT_FULL:
+                    state_indices.append(_dsa_payload())
                 elif st in (StateType.SWA, StateType.DRAFT_SWA):
                     state_indices.append(_swa_payload())
                 elif st == StateType.DSA:

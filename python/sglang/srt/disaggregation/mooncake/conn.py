@@ -586,6 +586,7 @@ class MooncakeKVManager(CommonKVManager):
         prefill_data_indices: npt.NDArray[np.int32],
         dst_data_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
+        force_mha_layout: bool = False,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -599,7 +600,7 @@ class MooncakeKVManager(CommonKVManager):
         layers_params = None
 
         # Decode pp size should be equal to prefill pp size or 1
-        if self.is_mla_backend:
+        if self.is_mla_backend and not force_mha_layout:
             src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
                 self.get_mla_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
             )
@@ -998,6 +999,7 @@ class MooncakeKVManager(CommonKVManager):
                     )
             elif st in (
                 StateType.SWA,
+                StateType.DRAFT_FULL,
                 StateType.DRAFT_SWA,
                 StateType.DSA,
                 StateType.SWA_RING,
@@ -1029,6 +1031,7 @@ class MooncakeKVManager(CommonKVManager):
                         src_indices = src_indices[: len(dst_indices_local)]
                     else:
                         dst_indices_local = dst_indices_local[: len(src_indices)]
+                force_mha_layout = st in (StateType.DRAFT_FULL, StateType.DRAFT_SWA)
                 rc = (
                     self._send_kvcache_generic(
                         mooncake_session_id=req.mooncake_session_id,
@@ -1038,6 +1041,7 @@ class MooncakeKVManager(CommonKVManager):
                         prefill_data_indices=np.array(src_indices, dtype=np.int32),
                         dst_data_indices=np.array(dst_indices_local, dtype=np.int32),
                         executor=executor,
+                        force_mha_layout=force_mha_layout,
                     )
                     or rc
                 )

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 class StateType(str, enum.Enum):
     MAMBA = "mamba"
     SWA = "swa"
+    DRAFT_FULL = "draft_full"
     DRAFT_SWA = "draft_swa"
     DSA = "dsa"
     # DeepSeek-V4 unified_kv SWA ring: addressed per-row by ring slot
