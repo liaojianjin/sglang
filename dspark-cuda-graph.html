@@ -1,0 +1,198 @@
+<title>DSpark × DeepSeek-V4 · CUDA graph capture / replay</title>
+<style>
+:root{
+  --bg:#F8FAF8; --panel:#FFFFFF; --ink:#1A1E1B; --muted:#5B635D; --faint:#8B948D;
+  --line:#E1E5E1; --line2:#CDD4CE; --accent:#2F5D52;
+  --add-bg:#E9F5EE; --add-bd:#9CCFB4; --add-ink:#0B4A32; --add-sub:#14714E;
+  --mod-bg:#FBF1E2; --mod-bd:#E4B577; --mod-ink:#5C3305; --mod-sub:#935713;
+  --plain-bg:#F2F4F2; --plain-bd:#DDE2DD;
+  --mono:ui-monospace,"SF Mono","Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",sans-serif;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#131614; --panel:#191D1A; --ink:#E4EAE5; --muted:#939C95; --faint:#6B746D;
+  --line:#2A2F2B; --line2:#3A413C; --accent:#7FB8A8;
+  --add-bg:#0E2A1E; --add-bd:#2E6B4E; --add-ink:#8FD8B4; --add-sub:#57B389;
+  --mod-bg:#2E2210; --mod-bd:#7A5A22; --mod-ink:#F0C888; --mod-sub:#CE9B4C;
+  --plain-bg:#1E231F; --plain-bd:#2E342F;
+}}
+:root[data-theme="dark"]{
+  --bg:#131614; --panel:#191D1A; --ink:#E4EAE5; --muted:#939C95; --faint:#6B746D;
+  --line:#2A2F2B; --line2:#3A413C; --accent:#7FB8A8;
+  --add-bg:#0E2A1E; --add-bd:#2E6B4E; --add-ink:#8FD8B4; --add-sub:#57B389;
+  --mod-bg:#2E2210; --mod-bd:#7A5A22; --mod-ink:#F0C888; --mod-sub:#CE9B4C;
+  --plain-bg:#1E231F; --plain-bd:#2E342F;
+}
+:root[data-theme="light"]{
+  --bg:#F8FAF8; --panel:#FFFFFF; --ink:#1A1E1B; --muted:#5B635D; --faint:#8B948D;
+  --line:#E1E5E1; --line2:#CDD4CE; --accent:#2F5D52;
+  --add-bg:#E9F5EE; --add-bd:#9CCFB4; --add-ink:#0B4A32; --add-sub:#14714E;
+  --mod-bg:#FBF1E2; --mod-bd:#E4B577; --mod-ink:#5C3305; --mod-sub:#935713;
+  --plain-bg:#F2F4F2; --plain-bd:#DDE2DD;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);margin:0;line-height:1.65}
+.wrap{max-width:960px;margin:0 auto;padding:48px 28px 80px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 10px}
+h1{font-size:27px;font-weight:600;line-height:1.35;margin:0 0 8px;text-wrap:balance}
+h2{font-size:19px;font-weight:600;margin:0 0 4px}
+.sub{color:var(--muted);font-size:14.5px;margin:0;max-width:68ch}
+.sub a{color:var(--accent)}
+.commit{display:inline-block;font-family:var(--mono);font-size:12px;color:var(--muted);border:1px solid var(--line2);border-radius:5px;padding:2px 8px;margin-top:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:30px 0 0}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.stat .k{font-family:var(--mono);font-size:11.5px;color:var(--faint);letter-spacing:.03em;overflow-wrap:anywhere}
+.stat .v{font-family:var(--mono);font-size:16px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.stat .m{font-size:12px;color:var(--muted);margin-top:2px}
+section{margin-top:52px}
+.phase{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;border-bottom:2px solid var(--accent);padding-bottom:10px;margin-bottom:6px}
+.phase .num{font-family:var(--mono);font-size:13px;color:var(--accent)}
+.phase .note{font-size:13px;color:var(--muted);margin-left:auto}
+.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin:14px 0 18px}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.tree{font-size:14px}
+.kids{margin-left:13px;padding-left:18px;border-left:1px solid var(--line2)}
+.node{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;border:1px solid var(--plain-bd);background:var(--plain-bg);border-radius:7px;padding:7px 12px;margin:6px 0}
+.node .fn{font-family:var(--mono);font-size:13px}
+.node .an{font-size:12.5px;color:var(--muted)}
+.node .file{font-family:var(--mono);font-size:11px;color:var(--faint);border:1px solid var(--line2);border-radius:4px;padding:0 7px;margin-left:auto;white-space:nowrap}
+.node.add{background:var(--add-bg);border-color:var(--add-bd)}
+.node.add .fn{color:var(--add-ink)}
+.node.add .an{color:var(--add-sub)}
+.node.mod{background:var(--mod-bg);border-color:var(--mod-bd)}
+.node.mod .fn{color:var(--mod-ink)}
+.node.mod .an{color:var(--mod-sub)}
+.loop{font-family:var(--mono);font-size:11px;color:var(--accent);border:1px dashed var(--accent);border-radius:9px;padding:0 8px;white-space:nowrap}
+.store{display:flex;justify-content:center;margin:34px 0}
+.store span{font-family:var(--mono);font-size:12.5px;color:var(--muted);border:1.5px dashed var(--line2);border-radius:20px;padding:7px 22px;text-align:center}
+.round{counter-reset:step;margin-top:16px;display:grid;gap:12px}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px 14px 52px;position:relative}
+.step::before{counter-increment:step;content:counter(step);position:absolute;left:16px;top:14px;width:22px;height:22px;border-radius:50%;background:var(--accent);color:var(--bg);font-family:var(--mono);font-size:12px;display:flex;align-items:center;justify-content:center}
+.step b{font-weight:600;font-size:14.5px}
+.step p{margin:3px 0 0;font-size:13.5px;color:var(--muted);max-width:75ch}
+.step code, .foot code{font-family:var(--mono);font-size:.92em;background:var(--plain-bg);border:1px solid var(--plain-bd);border-radius:4px;padding:0 4px;overflow-wrap:anywhere}
+.foot{margin-top:56px;border-top:1px solid var(--line);padding-top:18px;font-size:13px;color:var(--muted);max-width:75ch}
+@media (max-width:640px){.node .file{margin-left:0}.kids{margin-left:6px;padding-left:10px}}
+@media (prefers-reduced-motion:no-preference){.node{transition:border-color .15s}.node:hover{border-color:var(--accent)}}
+</style>
+
+<div class="wrap">
+<header>
+  <p class="eyebrow">sglang · speculative decoding · trace</p>
+  <h1>DSpark × DeepSeek-V4：CUDA graph capture 与 replay 调用树</h1>
+  <p class="sub">场景：target 与 draft 共用捆绑 checkpoint <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-DSpark/blob/main/config.json">DeepSeek-V4-Flash-DSpark</a>（<span style="font-family:var(--mono);font-size:.92em">model_type=deepseek_v4</span>，draft 重映射为 <span style="font-family:var(--mono);font-size:.92em">DeepseekV4ForCausalLMDSpark</span>）。缩进为调用深度，颜色标注该函数在本 commit 中的状态。</p>
+  <span class="commit">commit 6cc9352dfe · [Spec] Add DSpark: confidence-scheduled speculative decoding (#30261)</span>
+
+  <div class="stats">
+    <div class="stat"><div class="k">dspark_block_size</div><div class="v">γ = 5</div><div class="m">draft 每轮一次 forward 提 5 token</div></div>
+    <div class="stat"><div class="k">num_draft_tokens</div><div class="v">6</div><div class="m">verify 窗口 = 锚点 + γ</div></div>
+    <div class="stat"><div class="k">dspark_target_layer_ids</div><div class="v">40 · 41 · 42</div><div class="m">43 层中捕获最后三层 aux hidden</div></div>
+    <div class="stat"><div class="k">dspark_markov_rank</div><div class="v">256</div><div class="m">Markov head 逐步修正 draft logits</div></div>
+    <div class="stat"><div class="k">dspark_noise_token_id</div><div class="v">128799</div><div class="m">block 内未知位置的占位 token</div></div>
+    <div class="stat"><div class="k">sliding_window</div><div class="v">128</div><div class="m">draft SWA 窗口（含在写 block）</div></div>
+  </div>
+
+  <div class="legend">
+    <span><i style="background:var(--add-bg);border:1px solid var(--add-bd)"></i>本 commit 新增</span>
+    <span><i style="background:var(--mod-bg);border:1px solid var(--mod-bd)"></i>本 commit 修改</span>
+    <span><i style="background:var(--plain-bg);border:1px solid var(--plain-bd)"></i>原有流程</span>
+  </div>
+</header>
+
+<section>
+  <div class="phase"><span class="num">phase 1a</span><h2>capture — target worker</h2><span class="note">启动期 · 每个 token 桶录一张 TARGET_VERIFY 图</span></div>
+  <div class="tree">
+    <div class="node mod"><span class="fn">DecodeCudaGraphRunner.__init__</span><span class="an">ragged_verify_mode = True（DSPARK + compact + 非 draft）</span><span class="file">decode_cuda_graph_runner.py</span></div>
+    <div class="kids">
+      <div class="node add"><span class="fn">ragged_verify_compact_graphs_enabled()</span><span class="an">读 SGLANG_RAGGED_VERIFY_MODE</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      <div class="node add"><span class="fn">_build_ragged_verify_token_buckets()</span><span class="an">桶 = {6 × bs}，如 {6, 12, 24, 48, …}</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      <div class="node mod"><span class="fn">capture_one_batch_size(size=桶)</span><span class="loop">for 每个桶</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      <div class="kids">
+        <div class="node add"><span class="fn">_ragged_capture_slots(桶)</span><span class="an">槽位 = min(桶, max_bs)</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="node mod"><span class="fn">capture_prepare(bs=槽位, num_tokens=桶)</span><span class="an">bs 与 token 数解耦</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="node add"><span class="fn">_capture_ragged_verify_layout(桶)</span><span class="an">合成 verify_lens，每请求 ∈ [1, 6]</span><span class="file">ragged_verify.py（新）</span></div>
+        <div class="node mod"><span class="fn">DFlashVerifyInput(draft_token_num=6, ragged_verify_layout=…)</span><span class="an">spec_info 携带布局</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="node"><span class="fn">torch.cuda.graph 录制</span><span class="an">warmup + forward，以下调用被录进图</span><span class="file">graph capture</span></div>
+        <div class="kids">
+          <div class="node mod"><span class="fn">init_forward_metadata_target_verify(…, ragged_layout)</span><span class="an">raw 元数据带 verify_lens / extend_start_loc</span><span class="file">deepseek_v4_backend.py</span></div>
+          <div class="node mod"><span class="fn">make_forward_metadata_from_raw_verify()</span><span class="an">图内按 ragged 长度因果展开</span><span class="file">deepseek_v4_backend.py</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">ExpandPrefillCausally · BuildCausalSwaPageIndices</span><span class="an">device 侧 JIT kernel，无 D2H 同步</span><span class="file">dsv4/attn_metadata_kernels.py（新）</span></div>
+          </div>
+          <div class="node mod"><span class="fn">DeepseekV4Model.forward()</span><span class="an">逐层捕获 layer 40 / 41 / 42 → 3 份 aux hidden</span><span class="file">deepseek_v4.py</span></div>
+        </div>
+        <div class="node mod"><span class="fn">_make_graph_key(_capture_graph_size(…))</span><span class="an">key = token 桶（原语义为 bs）</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="phase"><span class="num">phase 1b</span><h2>capture — draft worker</h2><span class="note">启动期 · 图按 bs 索引 · 每请求 5 token（num_tokens_per_bs = 6 − 1）</span></div>
+  <div class="tree">
+    <div class="node mod"><span class="fn">capture_one_batch_size(size=bs)</span><span class="an">draft 排除 ragged 模式；有 forward_embed 故跳过 input_embeds 分支</span><span class="file">decode_cuda_graph_runner.py</span></div>
+    <div class="kids">
+      <div class="node"><span class="fn">torch.cuda.graph 录制</span><span class="an">draft 也以 TARGET_VERIFY bucket 录 block 图</span><span class="file">graph capture</span></div>
+      <div class="kids">
+        <div class="node add"><span class="fn">init_forward_metadata_dspark_draft_block(block=5)</span><span class="an">_GraphBucket.TARGET_VERIFY 且 is_dspark_draft 分支</span><span class="file">deepseek_v4_backend.py</span></div>
+        <div class="kids">
+          <div class="node add"><span class="fn">get_dspark_swa_page_indices()</span><span class="an">SWA(128) 窗口须含 block 内前 k−1 个在写 token</span><span class="file">deepseek_v4_backend.py</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">ComputeDsparkWindowGather · BuildDsparkSwaPageIndices</span><span class="an">在写 token 位于 out_cache_loc，尚未进 req_to_token 页表</span><span class="file">dspark_attn_metadata.py（新）</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="node add"><span class="fn">_forward_is_dp_local()</span><span class="an">本场景返回 False：draft 是 DSV4，保持 dp-global padding 路径</span><span class="file">decode_cuda_graph_runner.py</span></div>
+  </div>
+</section>
+
+<div class="store"><span>graph store — ShapeKey(size = token 桶) ← target verify 图 · ShapeKey(size = bs) ← draft block 图<br>capture 存图 ↓ · replay 取图 ↑</span></div>
+
+<section>
+  <div class="phase"><span class="num">phase 2</span><h2>replay — 运行期每轮 target verify</h2><span class="note">planner 已产出 RaggedVerifyLayout（verify_lens[i] ∈ [1, 6]）</span></div>
+  <div class="tree">
+    <div class="node"><span class="fn">DSparkWorkerV2 → target verify forward</span><span class="an">draft 图（bs-keyed）已回放完，提出 5 token/请求</span><span class="file">dspark_worker_v2.py（新）</span></div>
+    <div class="kids">
+      <div class="node mod"><span class="fn">can_run_graph(forward_batch)</span><span class="an">判定能否走图</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      <div class="kids">
+        <div class="node add"><span class="fn">resolve_ragged_verify_layout(batch)</span><span class="an">从 spec_info 取布局</span><span class="file">ragged_verify.py（新）</span></div>
+        <div class="node add"><span class="fn">_can_run_ragged_verify_graph()</span><span class="an">总 token ≤ 最大桶 且 bs ≤ 槽位</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      </div>
+      <div class="node mod"><span class="fn">execute(forward_batch)</span><span class="an">回放入口</span><span class="file">decode_cuda_graph_runner.py</span></div>
+      <div class="kids">
+        <div class="node mod"><span class="fn">load_batch()</span><span class="an">选桶、填静态 buffer</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="kids">
+          <div class="node add"><span class="fn">_ragged_graph_num_tokens() → round_up_grid</span><span class="an">总 verify token 上取整到最小可容桶</span><span class="file">ragged_verify.py（新）</span></div>
+          <div class="node mod"><span class="fn">buffer_registry.fill_from(pad 到桶)</span><span class="an">padded_num_tokens = 桶</span><span class="file">decode_cuda_graph_runner.py</span></div>
+          <div class="node mod"><span class="fn">init_forward_metadata_out_graph()</span><span class="an">host 侧（图外）元数据路径</span><span class="file">deepseek_v4_backend.py</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">_resolve_verify_layout()</span><span class="an">校验布局并 pad 到槽位</span><span class="file">deepseek_v4_backend.py</span></div>
+            <div class="node add"><span class="fn">_target_verify_graph_key()</span><span class="an">graph key ← token 数</span><span class="file">deepseek_v4_backend.py</span></div>
+            <div class="node mod"><span class="fn">init_forward_metadata_target_verify(…, ragged_layout)</span><span class="an">extend_seq_lens = verify_lens</span><span class="file">deepseek_v4_backend.py</span></div>
+          </div>
+          <div class="node mod"><span class="fn">_make_graph_key(桶)</span><span class="an">与 capture 完全同 key</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        </div>
+        <div class="node add"><span class="fn">read_done_post_replay 判定</span><span class="an">breakable 图回放中重读 req_to_token，WAR event 后置</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="node"><span class="fn">backend.replay(ShapeKey)</span><span class="an">整张图一次回放</span><span class="file">decode_cuda_graph_runner.py</span></div>
+        <div class="kids">
+          <div class="node mod"><span class="fn">make_forward_metadata_from_raw_verify()</span><span class="an">图内按 verify_lens 重建元数据</span><span class="file">deepseek_v4_backend.py</span></div>
+          <div class="node mod"><span class="fn">DeepseekV4Model.forward()</span><span class="an">verify 的同时产出下一轮 aux hidden（40/41/42）</span><span class="file">deepseek_v4.py</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="phase"><span class="num">round</span><h2>一轮 decode round 的完整时序</h2></div>
+  <div class="round">
+    <div class="step"><b>draft forward（bs-keyed 图回放）</b><p><code>DeepseekV4ForCausalLMDSpark</code> 以上一轮 target 的 aux hidden（layer 40/41/42）与注入的 KV（<code>TargetHiddenKvInjector</code>）为条件，未知位置填 noise token <code>128799</code>，一次 forward 提出 5 个 token/请求；Markov head（rank 256）对每步 logits 做序贯修正。</p></div>
+    <div class="step"><b>planner 决定 verify 长度</b><p><code>DSparkVerifyPlanner</code> + <code>BlockAcceptEstimator</code> 按置信度给每个请求分配 <code>verify_lens[i] ∈ [1, 6]</code>，得到 <code>RaggedVerifyLayout</code>；总 token 数经 <code>round_up_grid</code> 上取整到最小可容桶。</p></div>
+    <div class="step"><b>target verify（token-keyed 图回放）</b><p>即 phase 2 的调用树：选桶 → 填 buffer → host 侧元数据 → 同 key 取图回放；图内按 <code>verify_lens</code> 重建 attention 元数据并完成 verify forward，顺带产出下一轮 aux hidden。</p></div>
+    <div class="step"><b>接受 / 拒绝 → commit</b><p>verify kernel 取最长匹配前缀 commit；target 的 hidden states 与 KV 注入 draft，回到第 1 步。</p></div>
+  </div>
+</section>
+
+<p class="foot">依据 sglang commit <code>6cc9352dfe</code>（PR #30261）。本场景两个未触发的新增分支也已标注：<code>_forward_is_dp_local()</code> 仅豁免非 DSV4 的 dense draft；<code>input_embeds</code> 静态 buffer 填充因 draft 模型自带 <code>forward_embed</code> 而跳过。配套的 markdown 版（含 mermaid 图）见仓库根目录 <code>dspark-cuda-graph-analysis.md</code>。</p>
+</div>
