@@ -72,6 +72,21 @@ section{margin-top:52px}
 .step p{margin:3px 0 0;font-size:13.5px;color:var(--muted);max-width:75ch}
 .step code, .foot code{font-family:var(--mono);font-size:.92em;background:var(--plain-bg);border:1px solid var(--plain-bd);border-radius:4px;padding:0 4px;overflow-wrap:anywhere}
 .foot{margin-top:56px;border-top:1px solid var(--line);padding-top:18px;font-size:13px;color:var(--muted);max-width:75ch}
+.modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:16px}
+.mode{border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:14px 16px}
+.mode.on{border-color:var(--add-bd)}
+.mode h3{font-family:var(--mono);font-size:14px;font-weight:600;margin:0 0 6px}
+.mode.on h3{color:var(--add-ink)}
+.mode ul{margin:0;padding-left:18px;font-size:12.5px;color:var(--muted)}
+.mode li{margin:3px 0}
+.tbl{width:100%;border-collapse:collapse;margin-top:16px;font-size:13px}
+.tbl th{font-family:var(--mono);font-size:11.5px;letter-spacing:.04em;color:var(--faint);text-align:left;font-weight:500;border-bottom:1px solid var(--line2);padding:6px 10px}
+.tbl td{border-bottom:1px solid var(--line);padding:7px 10px;vertical-align:top}
+.tbl td:first-child{font-family:var(--mono);font-size:12.5px;white-space:nowrap}
+.tbl .m{color:var(--muted);font-size:12.5px}
+.yes{color:var(--add-sub);font-weight:600}
+.no{color:var(--mod-sub);font-weight:600}
+.tblwrap{overflow-x:auto}
 @media (max-width:640px){.node .file{margin-left:0}.kids{margin-left:6px;padding-left:10px}}
 @media (prefers-reduced-motion:no-preference){.node{transition:border-color .15s}.node:hover{border-color:var(--accent)}}
 </style>
@@ -192,6 +207,100 @@ section{margin-top:52px}
     <div class="step"><b>target verify（token-keyed 图回放）</b><p>即 phase 2 的调用树：选桶 → 填 buffer → host 侧元数据 → 同 key 取图回放；图内按 <code>verify_lens</code> 重建 attention 元数据并完成 verify forward，顺带产出下一轮 aux hidden。</p></div>
     <div class="step"><b>接受 / 拒绝 → commit</b><p>verify kernel 取最长匹配前缀 commit；target 的 hidden states 与 KV 注入 draft，回到第 1 步。</p></div>
   </div>
+</section>
+
+<section>
+  <div class="phase"><span class="num">panorama</span><h2>ragged verify 三种模式</h2><span class="note">SGLANG_RAGGED_VERIFY_MODE · 启动期校验，typo 立刻报错</span></div>
+  <div class="modes">
+    <div class="mode">
+      <h3>static（默认）</h3>
+      <ul>
+        <li>不构建 confidence head，planner 恒返回 None</li>
+        <li>verify 等长：每请求整窗 6 token</li>
+        <li>图按 bs 索引（原有行为）</li>
+      </ul>
+    </div>
+    <div class="mode">
+      <h3>cap-accept</h3>
+      <ul>
+        <li>confidence head + 预算 planner 生效</li>
+        <li>forward 仍等长整窗（run_non_compact）</li>
+        <li>预算只在 accept 阶段封顶接受长度，并进请求级指标</li>
+        <li>图仍按 bs 索引</li>
+      </ul>
+    </div>
+    <div class="mode on">
+      <h3>compact（本文主线）</h3>
+      <ul>
+        <li>verify_lens 真正裁剪 forward token 数</li>
+        <li>图按 token 桶索引，需 backend 支持</li>
+        <li>强制 SGLANG_PREP_IN_CUDA_GRAPH=1</li>
+        <li>SPS 表未初始化时退化 verify-all（等长但仍走桶图）</li>
+      </ul>
+    </div>
+  </div>
+  <p class="sub" style="margin-top:14px">KV 分配始终按整窗进行：<code>alloc_verify_window</code> 给每请求分配全部 6 个 cache slot；ragged 只裁 forward 的 query token，不裁 KV 窗口。</p>
+</section>
+
+<section>
+  <div class="phase"><span class="num">panorama</span><h2>planner → executor 数据流</h2><span class="note">布局的生产者与消费者 · 均为本 commit 新增文件</span></div>
+  <div class="tree">
+    <div class="node add"><span class="fn">DSparkConfidenceHead</span><span class="an">draft forward 时产出每位置置信度；STS 表提供每位置 sigmoid 温度</span><span class="file">dspark.py（新）</span></div>
+    <div class="kids">
+      <div class="node"><span class="fn">confidence relay（FutureMap）</span><span class="an">overlap 调度下滞后 2 step 传递（CONFIDENCE_RELAY_LAG_STEPS）</span><span class="file">overlap_utils.py</span></div>
+      <div class="kids">
+        <div class="node add"><span class="fn">HostConfidenceBudgetPlanner.compute_budget</span><span class="an">SPS 成本表 + 滞后置信度 → 全 batch verify token 预算</span><span class="file">dspark_planner.py（新）</span></div>
+        <div class="kids">
+          <div class="node add"><span class="fn">dspark_block_accept_estimator</span><span class="an">置信度 → 接受长度估计（预算的依据）</span><span class="file">dspark_block_accept_estimator.py（新）</span></div>
+          <div class="node add"><span class="fn">DSparkVerifyPlanner.schedule_layout</span><span class="an">预算摊到每请求 → verify_lens；device 侧调度 kernel</span><span class="file">kernels/dspark_schedule.py（新）</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">verify_layout_grid → round_up_grid</span><span class="an">对齐 runner 的 capture_num_tokens 桶网格</span><span class="file">dspark_planner.py（新）</span></div>
+            <div class="node add"><span class="fn">ragged_layout_exceeds_captured_grid</span><span class="an">请求数超槽位或 token 超最大桶 → 放弃 ragged 回退</span><span class="file">dspark_planner.py（新）</span></div>
+            <div class="node add"><span class="fn">dp_global_verify_tier_num_tokens · idle_ragged_layout</span><span class="an">DP attention 下各 rank tier 协商一致；idle rank 参与集合通信</span><span class="file">dspark_planner.py（新）</span></div>
+          </div>
+          <div class="node add"><span class="fn">RaggedVerifyLayout</span><span class="an">verify_lens / graph_num_tokens / qo_indptr；挂到 DFlashVerifyInput.ragged_verify_layout 随 batch 流动</span><span class="file">ragged_verify.py（新）</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">PaddedToBucket · BuildQoIndptr</span><span class="an">布局装配 Triton kernel（后续 #31582 移入 sglang.kernels.ops）</span><span class="file">ragged_verify_kernels.py（新）</span></div>
+          </div>
+          <div class="node add"><span class="fn">TargetVerifyExecutor.run_compact</span><span class="an">按布局跑 token 桶图；run_non_compact / run_idle_participation 兜底</span><span class="file">dspark_verify.py（新）</span></div>
+          <div class="kids">
+            <div class="node add"><span class="fn">DsparkVerifyEpilogue.capture_hook</span><span class="an">accept 判定折叠进 CUDA graph 图内；图外 read_accept 只读结果</span><span class="file">dspark_verify.py（新）</span></div>
+            <div class="kids">
+              <div class="node add"><span class="fn">dspark_accept · dspark_verify_window</span><span class="an">ragged 接受 / 验证窗口 kernel</span><span class="file">kernels/（新）</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="phase"><span class="num">panorama</span><h2>attention backend 能力矩阵</h2><span class="note">supports_ragged_verify_graph · 默认 False（base_attn_backend.py）</span></div>
+  <div class="tblwrap"><table class="tbl">
+    <tr><th>backend</th><th>支持</th><th>实现方式</th></tr>
+    <tr><td>deepseek_v4_backend.py</td><td class="yes">✓</td><td class="m">本文主线：raw 元数据带 verify_lens / extend_start_loc，图内 ExpandPrefillCausally 展开</td></tr>
+    <tr><td>trtllm_mha_backend.py</td><td class="yes">✓</td><td class="m">is_ragged_verify 标记；fused 图内 kernel 跳过 ragged batch，回放前 eager 重建几何（_write_ragged_verify_graph_metadata）</td></tr>
+    <tr><td>flashattention_backend.py</td><td class="yes">✓</td><td class="m">build_ragged_target_verify_geometry 的 cu_seqlens_q/k 直接喂 FA3 varlen 路径</td></tr>
+    <tr><td>flashinfer_backend.py</td><td class="no">✗</td><td class="m">显式 NotImplementedError，提示关闭 SGLANG_RAGGED_VERIFY_MODE</td></tr>
+    <tr><td>deepseek_v4_backend_hip_radix.py</td><td class="no">✗</td><td class="m">HIP 上显式 NotImplementedError（graph 与 eager 两处拦截）</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <div class="phase"><span class="num">panorama</span><h2>环境变量与 CLI</h2></div>
+  <div class="tblwrap"><table class="tbl">
+    <tr><th>配置项</th><th>默认</th><th>作用</th></tr>
+    <tr><td>SGLANG_RAGGED_VERIFY_MODE</td><td>static</td><td class="m">三模式开关；启动期 read_ragged_verify_mode 即校验</td></tr>
+    <tr><td>SGLANG_PREP_IN_CUDA_GRAPH</td><td>—</td><td class="m">非 static 模式强制为 1（captured-graph 元数据准备路径）</td></tr>
+    <tr><td>SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS</td><td>2</td><td class="m">置信度 relay 滞后步数</td></tr>
+    <tr><td>SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE</td><td>false</td><td class="m">测试用：capture 退回均匀布局</td></tr>
+    <tr><td>SGLANG_LOG_DECODE_GRAPH_KEY</td><td>false</td><td class="m">每次回放打印 graph key，排查选桶问题</td></tr>
+    <tr><td>--speculative-dspark-block-size</td><td>读 config</td><td class="m">γ（本场景 config 给 5）</td></tr>
+    <tr><td>--speculative-dspark-sps-table-path</td><td>未设</td><td class="m">SPS 成本表；缺省时 compact 退化 verify-all</td></tr>
+    <tr><td>--speculative-dspark-confidence-sts-path</td><td>未设</td><td class="m">STS 每位置温度校准表</td></tr>
+  </table></div>
+  <p class="sub" style="margin-top:14px">外围（简述）：cap-accept 模式下 <code>tokenizer_manager.py</code> / <code>metrics_reporter.py</code> 记录请求级接受指标；<code>dspark_observability.py</code> 提供 ragged 观测字段。测试：<code>test_ragged_verify.py</code>、<code>test_ragged_verify_backend_capability.py</code>、<code>test_dspark_scheduler.py</code>、<code>test_dspark_kernel_parity.py</code>。</p>
 </section>
 
 <p class="foot">依据 sglang commit <code>6cc9352dfe</code>（PR #30261）。本场景两个未触发的新增分支也已标注：<code>_forward_is_dp_local()</code> 仅豁免非 DSV4 的 dense draft；<code>input_embeds</code> 静态 buffer 填充因 draft 模型自带 <code>forward_embed</code> 而跳过。配套的 markdown 版（含 mermaid 图）见仓库根目录 <code>dspark-cuda-graph-analysis.md</code>。</p>

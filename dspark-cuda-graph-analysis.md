@@ -161,7 +161,106 @@ flowchart TB
 
 图例：绿色 = 本 commit 新增函数；橙色 = 本 commit 修改函数；灰色 = 原有流程。
 
-## 6. 四个文件的修改动机（本场景视角）
+## 6. ragged verify 全景
+
+前几节聚焦四个核心文件；这一节把 ragged verify 机制涉及的**全部**文件收进来，按"模式语义 → 数据结构 → 数据流 → backend 能力 → 配置项"展开。
+
+### 6.1 三种模式（`SGLANG_RAGGED_VERIFY_MODE`）
+
+| 模式 | verify_lens 调度 | verify forward | CUDA graph | 依赖 |
+|---|---|---|---|---|
+| `static`（默认） | 无。不构建 confidence head（`build_confidence_head` 返回 None），planner 恒返回 None 布局 | 等长，每请求整窗 6 token | 按 **bs** 索引（原有行为） | 无 |
+| `cap-accept` | 有。confidence head + budget planner 产出每请求预算 | **仍等长整窗**（`run_non_compact`），预算只在 **accept 阶段封顶**接受长度，并进请求级指标 | 按 **bs** 索引 | confidence head 权重；`SGLANG_PREP_IN_CUDA_GRAPH=1` |
+| `compact` | 有。同上，且 `verify_lens` 真正**裁剪 forward 的 token 数** | ragged（`run_compact` / `_run_ragged`），总 token = Σverify_lens | 按 **token 桶**索引（本文主线） | 同上；再加 backend `supports_ragged_verify_graph` |
+
+要点：
+
+- 非 static 模式要求 draft checkpoint **自带训练过的 confidence head**（`enable_confidence_head` + 权重），否则启动即报错；
+- 非 static 模式强制 `SGLANG_PREP_IN_CUDA_GRAPH=1`——否则每 step 的 `verify_lens_cpu` host 读会落在关键路径上；
+- compact 下若 SPS 成本表未初始化（flat），退化为 **verify-all**：仍走 token 桶图，但布局是缓存的 uniform 布局（等长），调度收益为零，启动时会告警提示传 `--speculative-dspark-sps-table-path`；
+- KV 分配始终按**整窗**进行：`alloc_verify_window` 给每请求分配全部 6 个 cache slot，ragged 只裁 forward 的 query token，不裁 KV 窗口。
+
+### 6.2 数据结构与工具（`ragged_verify.py`，新文件，304 行）
+
+`RaggedVerifyLayout`（frozen msgspec struct）是贯穿全链路的载体，挂在 `DFlashVerifyInput.ragged_verify_layout` 上随 batch 流动：
+
+| 字段/方法 | 作用 |
+|---|---|
+| `verify_lens`（device int32） | 每请求 verify token 数，∈ [1, 6]（锚点必验，`__post_init__` 校验 ≥1 且 Σ=total） |
+| `graph_num_tokens` | 经 `round_up_grid` 上取整后的 token 桶，即 graph key |
+| `extend_start_loc` / `qo_indptr_device` | 每请求在扁平 token 序列中的起点 / 前缀和（由 `BuildQoIndptr` kernel 装配） |
+| `from_verify_lens(grid=…)` | host 侧构造：算 total、选桶、装配 indptr |
+| `from_verify_lens_device` | device 侧构造（compact 的 host-free 路径） |
+| `padded_to_bucket(padded_bs)` | pad 到图槽位数（`PaddedToBucket` Triton kernel，无效槽 verify_len=0 但布局总和补齐到桶） |
+| `build_capture_verify_lens` | capture 专用：把桶 token 数尽量均匀摊进槽位（`base+1`×rem + `base`×其余） |
+| `build_ragged_target_verify_geometry` | 给通用 backend 的几何转换：产出 `cu_seqlens_q/k`、`cache_seqlens`（FA3 / TRTLLM MHA 直接消费） |
+| `compute_target_verify_graph_key` | 统一的 graph key 计算：非 ragged 返回 `(bs, bs×6)`，ragged 返回 `(桶, 桶)` |
+| `compute_uniform/ragged_extend_lengths` | DSV4 backend 元数据的等长/ragged 长度计算 |
+
+配套 kernel 文件 `ragged_verify_kernels.py`（新，199 行）：`PaddedToBucket`、`BuildQoIndptr` 等 Triton 布局 kernel。注意：后续 commit `216b750c8f`（#31582）已把它并入 `sglang.kernels.ops`。
+
+### 6.3 planner → executor 数据流（B 组）
+
+```mermaid
+flowchart TB
+  classDef added fill:#e8f5ee,stroke:#0e7a55,color:#0b3d2c
+  classDef store fill:#f2f2ef,stroke:#9a9a94,color:#33332f
+
+  CH["DSparkConfidenceHead (dspark.py)<br/>draft forward 时产出置信度<br/>STS 每位置温度校准"]:::added
+  RELAY["confidence relay (overlap_utils.py FutureMap)<br/>overlap 调度下滞后 2 step 传递<br/>SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS"]:::store
+  BAE["dspark_block_accept_estimator.py<br/>置信度 → 接受长度估计"]:::added
+  BP["HostConfidenceBudgetPlanner (dspark_planner.py)<br/>SPS 成本表 + 滞后置信度 → verify token 预算"]:::added
+  SCHED["DSparkVerifyPlanner.schedule_layout<br/>预算 → 每请求 verify_lens<br/>(kernels/dspark_schedule.py)"]:::added
+  GRID["verify_layout_grid / round_up_grid<br/>对齐已捕获 token 桶；<br/>ragged_layout_exceeds_captured_grid → 回退"]:::added
+  LAYOUT["RaggedVerifyLayout<br/>挂到 DFlashVerifyInput.ragged_verify_layout"]:::store
+  EXEC["TargetVerifyExecutor (dspark_verify.py)<br/>run_compact / run_non_compact / run_idle_participation"]:::added
+  EPI["DsparkVerifyEpilogue<br/>accept 折进 capture_hook（图内）<br/>kernels/dspark_accept.py · dspark_verify_window.py"]:::added
+
+  CH --> RELAY --> BP
+  BAE --> BP
+  BP --> SCHED --> GRID --> LAYOUT --> EXEC --> EPI
+```
+
+分环节说明：
+
+1. **置信度产生**（`dspark.py::DSparkConfidenceHead`）：draft forward 时对每个 draft 位置输出置信度，STS 表（`--speculative-dspark-confidence-sts-path`，`dspark_sts_fit.py` 离线拟合）提供每位置 sigmoid 温度；
+2. **置信度传递**（`overlap_utils.py`）：overlap 调度下置信度经 `FutureMap` 的 confidence relay 跨 step 传递，预算计算用的是**滞后 2 step** 的置信度（`SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS`，默认 2）——避免在关键路径上同步等待当前 step；
+3. **预算计算**（`HostConfidenceBudgetPlanner`）：SPS 成本表（`benchmark/dspark_sps_profiler.py` 离线 profile，`--speculative-dspark-sps-table-path` 加载）把置信度换算为全 batch 的 verify token 预算；
+4. **长度调度**（`schedule_layout` + `kernels/dspark_schedule.py`）：预算摊到每请求得到 `verify_lens`，并经 `_budget_aligned_to_graph_tier` 对齐图层级；
+5. **桶对齐与准入**：`verify_layout_grid` 取 runner 的 `capture_num_tokens` 做网格，`ragged_layout_exceeds_captured_grid`（请求数超槽位或 token 超最大桶）时放弃 ragged 回退；DP attention 下还有 **tier 协商**——`dp_global_verify_tier_num_tokens` 把各 rank 的桶 gather 成一致值（`dp-gathered` tier），非 DP 则为 `dynamic` tier，DP idle rank 用 `idle_ragged_layout` 参与集合通信；
+6. **执行与接受**（`dspark_verify.py`）：`TargetVerifyExecutor.run_compact` 按布局跑 token 桶图；`DsparkVerifyEpilogue` 把 accept（`kernels/dspark_accept.py`、`dspark_verify_window.py`）折叠进 CUDA graph 的 `capture_hook`——接受判定本身也录进图内，`read_accept` 在图外只读结果。
+
+### 6.4 attention backend 能力矩阵（C 组）
+
+`supports_ragged_verify_graph` 定义在 `base_attn_backend.py`，默认 **False**；`DecodeCudaGraphRunner._can_run_ragged_verify_graph` 以它做准入的第一道闸门。
+
+| backend | 支持 | 实现方式 |
+|---|---|---|
+| `deepseek_v4_backend.py` | ✅ | 本文主线：raw 元数据带 `verify_lens`/`extend_start_loc`，图内 `ExpandPrefillCausally` 展开 |
+| `trtllm_mha_backend.py`（+189 行） | ✅ | `TRTLLMMHAMetadata.is_ragged_verify` 标记；fused 图内 kernel 跳过 ragged batch，改由 `_write_ragged_verify_graph_metadata` 每次回放前 eager 重建（`build_ragged_target_verify_geometry`） |
+| `flashattention_backend.py`（+93 行） | ✅ | 直接以 `build_ragged_target_verify_geometry` 的 `cu_seqlens_q/k` 喂 FA3 varlen 路径 |
+| `flashinfer_backend.py` | ❌ | 显式 `NotImplementedError`（提示关掉 `SGLANG_RAGGED_VERIFY_MODE`） |
+| `deepseek_v4_backend_hip_radix.py` | ❌ | HIP 上显式 `NotImplementedError`（graph 与 eager 两处都拦截） |
+
+### 6.5 环境变量与 CLI
+
+| 配置项 | 默认 | 作用 |
+|---|---|---|
+| `SGLANG_RAGGED_VERIFY_MODE` | `static` | 三模式开关（typo 会在启动期 `read_ragged_verify_mode` 校验时立刻报错，而非 metrics 路径） |
+| `SGLANG_PREP_IN_CUDA_GRAPH` | — | 非 static 模式强制为 1（captured-graph 元数据准备路径） |
+| `SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS` | 2 | 置信度 relay 滞后步数 |
+| `SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE` | false | 测试用：capture 退回均匀布局（槽位 = 桶/6） |
+| `SGLANG_LOG_DECODE_GRAPH_KEY` | false | 每次回放打印 graph key（worker/键值/模式/槽位），排查选桶问题 |
+| `--speculative-dspark-block-size` | 读 config | γ（本场景 config 给 5） |
+| `--speculative-dspark-sps-table-path` | 未设 | SPS 成本表；缺省时 compact 退化 verify-all |
+| `--speculative-dspark-confidence-sts-path` | 未设 | STS 每位置温度校准表 |
+
+### 6.6 外围与测试（D/E，仅列出）
+
+外围：`tokenizer_manager.py` 与 `metrics_reporter.py` 在 cap-accept 模式下记录请求级接受指标；`dspark_observability.py` 提供 ragged 相关观测字段；`server_args.py` 承载上述 CLI。
+测试：`test_ragged_verify.py`（布局/选桶单测）、`test_ragged_verify_backend_capability.py`（能力矩阵）、`test_dspark_scheduler.py`（调度）、`test_dspark_kernel_parity.py`（kernel 与参考实现对拍）。
+
+## 7. 四个文件的修改动机（本场景视角）
 
 | 文件 | 在链路中的位置 | 为什么必须改 |
 |---|---|---|
