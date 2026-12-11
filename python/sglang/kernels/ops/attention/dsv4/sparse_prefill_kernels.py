@@ -65,6 +65,7 @@ def _combine_topk_swa_indices_kernel(
     num_reqs,
     top_k,
     EXPLICIT_SWA: tl.constexpr,
+    SWA_FIRST: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     WINDOW_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -116,26 +117,35 @@ def _combine_topk_swa_indices_kernel(
     # Whole rows, -1 padded, so the output needs no fill pass:
     # [top-k (-1 holes kept) | window | -1 up to WIDTH].
     offset = tl.arange(0, PADDED_WIDTH)[None, :]
-    in_topk = offset < topk_len[:, None]
+    if SWA_FIRST:
+        topk_offset = offset - swa_len[:, None]
+        swa_offset = swa_len[:, None] - 1 - offset
+        in_swa = offset < swa_len[:, None]
+    else:
+        topk_offset = offset
+        swa_offset = offset - topk_len[:, None]
+        in_swa = (swa_offset >= 0) & (swa_offset < swa_len[:, None])
+    in_topk = (topk_offset >= 0) & (topk_offset < topk_len[:, None])
     topk_vals = tl.load(
-        topk_indices_ptr + topk_row + offset, mask=valid[:, None] & in_topk, other=-1
+        topk_indices_ptr + topk_row + topk_offset,
+        mask=owned[:, None] & in_topk,
+        other=-1,
     )
     # Workspace SWA index: swa_base[r] + (gather_offset_in_buffer).
     # For positions [pos - swa_len + 1, pos], the buffer offsets are
     # [pos - swa_len + 1 - gather_start, pos - gather_start].
-    in_swa = offset < (topk_len + swa_len)[:, None]
     if EXPLICIT_SWA:
         swa_vals = tl.load(
             swa_indices_ptr
             + token.to(tl.int64)[:, None] * swa_indices_stride
-            + (offset - topk_len[:, None]),
-            mask=owned[:, None] & ~in_topk & in_swa,
+            + swa_offset,
+            mask=owned[:, None] & in_swa,
             other=-1,
         )
         swa_vals = tl.where(swa_vals >= 0, swa_base[:, None] + swa_vals, -1)
     else:
         swa_start = swa_base + pos - swa_len + 1 - gather_start
-        swa_vals = swa_start[:, None] + (offset - topk_len[:, None])
+        swa_vals = swa_start[:, None] + swa_offset
     vals = tl.where(
         in_topk,
         tl.where(topk_vals >= 0, topk_vals + compressed_base[:, None], -1),
@@ -171,6 +181,8 @@ def combine_topk_swa_indices(
     out_lens: Optional[torch.Tensor] = None,
     swa_indices: Optional[torch.Tensor] = None,
     swa_lengths: Optional[torch.Tensor] = None,
+    *,
+    swa_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Combine top-k and SWA indices for flash_mla_sparse_fwd.
 
@@ -180,6 +192,7 @@ def combine_topk_swa_indices(
     compressed_base and swa_base address the flat workspace. SWA-only layers use
     topk == 0, but compress_ratio must still be positive.
     Optional SWA indices are relative to swa_base and preserve replay floors.
+    With swa_first, write reversed SWA followed by the unchanged top-k span.
 
     Returns int32 indices [num_tokens, padded_topk_swa] and per-token scanned-prefix
     lengths, including -1 entries skipped by attention. Width is padded to 128.
@@ -247,6 +260,7 @@ def combine_topk_swa_indices(
         num_reqs,
         top_k=topk,
         EXPLICIT_SWA=swa_indices is not None,
+        SWA_FIRST=swa_first,
         COMPRESS_RATIO=compress_ratio,
         WINDOW_SIZE=window_size,
         WIDTH=combined_topk,

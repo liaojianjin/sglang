@@ -142,6 +142,27 @@ def test_negative_one_holes_are_kept():
     assert int(got_lens[0]) == 64 + WINDOW
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_swa_first_is_only_a_scanned_prefix_permutation(explicit):
+    case = _trailing_case([7, 512], [3, 4], topk=64, compress_ratio=4, pad_rows=3)
+    case["topk_indices"][:, 0] = -1
+    if explicit:
+        rows = case["query_pos"].numel()
+        offsets = torch.arange(WINDOW, dtype=torch.int32, device=DEVICE)
+        swa = offsets.repeat(rows, 1)
+        swa[:, 1] = -1
+        case.update(swa_indices=swa, swa_lengths=_i32([3, 0, 2, 5, 4, 6, 2, 0, 0, 0]))
+    original, lens = combine_topk_swa_indices(**case)
+    reordered, reordered_lens = combine_topk_swa_indices(**case, swa_first=True)
+    assert torch.equal(lens, reordered_lens)
+    for i, (pos, total) in enumerate(zip(case["query_pos"].tolist(), lens.tolist())):
+        split = min((pos + 1) // 4, 64) if total else 0
+        expected = torch.cat(
+            (original[i, split:total].flip(0), original[i, :split], original[i, total:])
+        )
+        assert torch.equal(reordered[i], expected)
+
+
 def test_non_trailing_query_positions():
     # Two requests; each rank of a two-way interleave holds every other row of
     # the extend, so the query positions are not the trailing tokens. The

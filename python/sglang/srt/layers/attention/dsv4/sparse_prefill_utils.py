@@ -302,6 +302,8 @@ class SparsePrefillChunkCache:
         compress_ratio: int,
         core_attn_metadata,
         c_page_size: int,
+        *,
+        swa_first: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(flat_token_ids, combined_indices, combined_lens)`` for one compressed
         layer. c128 gathers every block and combines once per chunk; a top-k ratio
@@ -320,8 +322,9 @@ class SparsePrefillChunkCache:
         gather = self.ensure_compressed(
             compress_ratio, core_attn_metadata.page_table, c_page_size
         )
+        kwargs = {"swa_first": True} if swa_first else {}
         combined_indices, combined_lens = self.combine_compressed(
-            compress_ratio, raw_indices[: self.num_qo_tokens]
+            compress_ratio, raw_indices[: self.num_qo_tokens], **kwargs
         )
         return gather.flat_token_ids, combined_indices, combined_lens
 
@@ -477,6 +480,8 @@ class SparsePrefillChunkCache:
         self,
         compress_ratio: int,
         sparse_raw_indices: torch.Tensor,
+        *,
+        swa_first: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``sparse_raw_indices`` is the top-k as request-local compressed
         positions, already the workspace coordinate ``combine_topk_swa_indices``
@@ -520,4 +525,5 @@ class SparsePrefillChunkCache:
             out_lens=gather.combined_lens,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=swa_first,
         )

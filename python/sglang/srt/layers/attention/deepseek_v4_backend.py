@@ -4744,8 +4744,15 @@ class DeepseekV4AttnBackend(
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+            # Only the fused MegaAttention path opts in. C128 reuses indices
+            # cached across layers; leave that shared layout unchanged.
+            swa_first = (
+                cos_sin_cache is not None
+                and compress_ratio in (1, 2, 4)
+                and envs.SGLANG_DSV4_MEGA_PREFILL_SWA_FIRST.get()
+            )
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
+                compress_ratio, core_attn_metadata, extra_page_size, swa_first=swa_first
             )
             if use_cutedsl_h16 and compress_ratio == 128:
                 combined_indices, combined_lens = cache.get_c128_combined(
